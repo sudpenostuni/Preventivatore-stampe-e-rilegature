@@ -124,8 +124,14 @@ async function startServer() {
         .map(
           (item, i) => `
           <tr style="border-bottom: 1px solid #e2e8f0;">
-            <td style="padding: 10px 8px; font-weight: 700; color: #0f172a;">#${i + 1} ${item.name || "Fascicolo"}${item.fileName ? `<br/><span style="font-size: 11px; font-weight: 400; color: #64748b;">📄 ${item.fileName}</span>` : ""}</td>
-            <td style="padding: 10px 8px; color: #334155;">${item.rilegatura || "-"}${item.isOmaggio ? ' <span style="color:#059669;font-weight:700;">(OMAGGIO)</span>' : ""}</td>
+            <td style="padding: 10px 8px; font-weight: 700; color: #0f172a;">
+              #${i + 1} ${item.name || "Fascicolo"}
+              ${item.fileName ? `<br/><span style="font-size: 11px; font-weight: 400; color: #64748b;">📄 ${item.fileName}</span>` : ""}
+              <br/><span style="font-size: 11px; font-weight: 500; color: #475569;">${item.format || "A4"} • ${item.qualityLabel || "Standard 600 dpi"} • ${item.paperLabel || "Carta 80gr"}</span>
+              ${item.twoUp ? ' <span style="font-size:10px;background:#fef3c7;color:#92400e;padding:1px 5px;border-radius:4px;font-weight:700;">2 PAG. SU 1</span>' : ""}
+              <br/><span style="font-size: 10px; font-weight: 400; color: #64748b;">Servizio gestione file: ${fmt(item.fileServiceFee ?? 0.3)}</span>
+            </td>
+            <td style="padding: 10px 8px; color: #334155;">${item.rilegatura || "-"}${item.format === "A3" && item.rilegaturaId && item.rilegaturaId !== "staple" && item.rilegaturaId !== "none" ? ' <span style="font-size:10px;color:#475569;">(A3 ×2)</span>' : ""}${item.isOmaggio ? ' <span style="color:#059669;font-weight:700;">(OMAGGIO)</span>' : ""}</td>
             <td style="padding: 10px 8px; text-align: center; color: #334155;">${item.bwPages || 0} B&N / ${item.colorPages || 0} Col.${item.isBwOnly ? '<br/><span style="font-size:10px;background:#0f172a;color:#fff;padding:2px 5px;border-radius:4px;">TUTTO B&N</span>' : ""}</td>
             <td style="padding: 10px 8px; text-align: center; font-weight: 700; color: #0f172a;">x${item.cps || 1}</td>
             <td style="padding: 10px 8px; text-align: right; font-weight: 700; color: #059669;">${fmt(item.costoSubtotale || 0)}</td>

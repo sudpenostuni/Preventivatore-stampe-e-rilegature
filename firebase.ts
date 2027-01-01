@@ -88,6 +88,15 @@ export interface PreventivoItem {
   bwPages: number;
   colorPages: number;
   cps: number;
+  format?: 'A4' | 'A3';
+  paperLabel?: string;
+  qualityLabel?: string;
+  isBwOnly?: boolean;
+  twoUp?: boolean;
+  fileServiceFee?: number;
+  costoStampa?: number;
+  costoRilegatura?: number;
+  scontoRilegatura?: number;
   costoSubtotale: number;
 }
 

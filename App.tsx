@@ -12,6 +12,9 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { 
   BINDING_TYPES, 
   PRICING_CONFIG, 
+  round5,
+  calcBwCost,
+  getColorUnitRate,
   WA_PHONE, 
   LOGO_URL, 
   OXFORD_LOGO_URL,
@@ -26,6 +29,10 @@ import { savePreventivoToFirestore, PreventivoItem } from './firebase';
 const fmt = (v: number) => new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' }).format(v);
 const safeNum = (v: any) => parseInt(v?.toString() || '0') || 0;
 
+type PrintFormat = 'A4' | 'A3';
+type PaperType = 'carta' | 'cartoncino';
+type PrintQuality = '600' | '1200';
+
 interface PrintJob {
   id: string;
   name: string;
@@ -35,8 +42,24 @@ interface PrintJob {
   bindingId: string;
   fileName?: string;
   file?: File;
-  isBwOnly?: boolean;
+  isBwOnly: boolean;
+  format: PrintFormat;
+  paperType: PaperType;
+  quality: PrintQuality;
+  twoUp: boolean;
 }
+
+const createDefaultJob = (overrides: Partial<PrintJob> & { id: string; name: string; bindingId: string }): PrintJob => ({
+  bwPages: 0,
+  colorPages: 0,
+  cps: 1,
+  isBwOnly: false,
+  format: 'A4',
+  paperType: 'carta',
+  quality: '600',
+  twoUp: false,
+  ...overrides,
+});
 
 const slideVariants = {
   initial: (direction: 'up' | 'down') => ({
@@ -139,7 +162,6 @@ const App: React.FC = () => {
   const [selectedBindingDetail, setSelectedBindingDetail] = useState<BindingType | null>(null);
   const [activeEditingJobId, setActiveEditingJobId] = useState<string | null>(null);
   const [isCartOpen, setIsCartOpen] = useState(false);
-  const [isAllBw, setIsAllBw] = useState(false);
   const [isBatchUploading, setIsBatchUploading] = useState(false);
   const [batchUploadProgress, setBatchUploadProgress] = useState<{ current: number; total: number; fileName: string } | null>(null);
   const [showSavedToast, setShowSavedToast] = useState(false);
@@ -147,42 +169,95 @@ const App: React.FC = () => {
   const carouselRef = useRef<HTMLDivElement>(null);
   const detailsRef = useRef<HTMLDivElement>(null);
 
-  // Calcolo totale dinamico per stampe e rilegature A4 standard + Convenzione Oxford
+  // Aggiornamento centralizzato opzioni fascicolo con regole automatiche Listino 2027
+  const updateJobOptions = (id: string, patch: Partial<PrintJob>) => {
+    setJobs(prev => prev.map(j => {
+      if (j.id !== id) return j;
+      const next: PrintJob = { ...j, ...patch };
+
+      // Se si attiva Tutto B&N, disattiva automaticamente Alta Definizione 1200 dpi
+      if (patch.isBwOnly === true) {
+        next.quality = '600';
+      }
+
+      // Se si seleziona manualmente Alta Definizione 1200 dpi, disattiva Tutto B&N
+      if (patch.quality === '1200' && next.isBwOnly) {
+        next.isBwOnly = false;
+      }
+
+      // Regola obbligatoria: Cartoncino 200g/300g + pagine a colori (con Tutto B&N disattivo) -> forza 1200 dpi
+      const hasColorPages = safeNum(next.colorPages) > 0;
+      if (next.paperType === 'cartoncino' && hasColorPages && !next.isBwOnly) {
+        next.quality = '1200';
+      }
+
+      return next;
+    }));
+  };
+
+  // Calcolo totale dinamico Listino 2027 (600 dpi / 1200 dpi, A4/A3, Carta/Cartoncino, 2 su 1, Servizio File € 0,30) + Convenzione Oxford
   const calculateTotals = () => {
-    // 1. Pagine colore complessive tra tutti i lavori per sconto volume (>50 pag colore totali = 0.25 anziche 0.30)
-    let totalColorPagesAllJobs = 0;
-    jobs.forEach(j => {
-      const isJobBw = isAllBw || !!j.isBwOnly;
-      const effectiveC = isJobBw ? 0 : safeNum(j.colorPages);
-      totalColorPagesAllJobs += effectiveC * Math.max(1, safeNum(j.cps || 1));
-    });
-
-    const isColorBulk = totalColorPagesAllJobs > PRICING_CONFIG.printColorThreshold;
-    const colorRateA4 = isColorBulk ? PRICING_CONFIG.printColorBulk : PRICING_CONFIG.printColorBase;
-    const bwRateA4 = PRICING_CONFIG.printBwStandard;
-
-    // Calcolo preliminare lordo di stampe e rilegature
     let totalPrintGross = 0;
+    let totalFileServiceGross = 0;
     let totalBindGross = 0;
 
     const preliminaryDetails = jobs.map(j => {
-      const isJobBw = isAllBw || !!j.isBwOnly;
+      const isJobBw = !!j.isBwOnly;
+      const isA3 = (j.format || 'A4') === 'A3';
+      const isCartoncino = (j.paperType || 'carta') === 'cartoncino';
+      const twoUp = !!j.twoUp;
+
       const originalB = safeNum(j.bwPages);
       const originalC = safeNum(j.colorPages);
-      const b = isJobBw ? (originalB + originalC) : originalB;
-      const c = isJobBw ? 0 : originalC;
+
+      let b = isJobBw ? (originalB + originalC) : originalB;
+      let c = isJobBw ? 0 : originalC;
+
+      // 2 Pagine su 1: dimezza le facciate arrotondando per eccesso
+      if (twoUp) {
+        b = Math.ceil(b / 2);
+        c = Math.ceil(c / 2);
+      }
+
       const totalPages = b + c;
       const copies = Math.max(1, safeNum(j.cps || 1));
 
-      // Costo stampa singola copia (A4 standard)
-      const singleCopyPrintCost = (b * bwRateA4) + (c * colorRateA4);
-      const jobPrintCost = singleCopyPrintCost * copies;
+      // Qualità effettiva (1200 dpi forzato su Cartoncino con pagine a colori se Tutto B&N è disattivo)
+      const forcedHdForCartoncino = isCartoncino && c > 0 && !isJobBw;
+      const effectiveQuality: PrintQuality = isJobBw
+        ? '600'
+        : (forcedHdForCartoncino ? '1200' : (j.quality || '600'));
+      const isHighDef = effectiveQuality === '1200';
 
+      const formatLabel = isA3 ? 'A3' : 'A4';
+      const qualityLabel = isHighDef ? 'Alta Definizione 1200 dpi' : 'Standard 600 dpi';
+      const paperLabel = isCartoncino
+        ? 'Cartoncino 200g / 300g'
+        : (isHighDef ? 'Carta 100gr' : 'Carta 80gr');
+
+      const colUnit = getColorUnitRate(isA3, isCartoncino, isHighDef);
+
+      // Costo stampa singola copia (usato per verifica soglia omaggio rilegatura)
+      const singleCopyBwRaw = calcBwCost(b, isA3, isCartoncino);
+      const singleCopyColorRaw = c * colUnit;
+      const singleCopyPrintCost = round5(singleCopyBwRaw + singleCopyColorRaw);
+
+      // Costo stampa totale fascicolo (A4 B/N progressivo applicato su pagineBN * copie)
+      const totalBwRaw = calcBwCost(b * copies, isA3, isCartoncino);
+      const totalColorRaw = (c * copies) * colUnit;
+      const jobPrintCost = round5(totalBwRaw + totalColorRaw);
+
+      // Servizio gestione / ricezione file: € 0,30 per ogni fascicolo
+      const fileServiceFee = PRICING_CONFIG.fileServiceFee;
+
+      // Rilegatura + regola A3 (raddoppia ×2 esclusa Doppia Spilla Metallica e Nessuna)
       const binding = BINDING_TYPES.find(bt => bt.id === j.bindingId) || BINDING_TYPES[0];
-      const unitBindPrice = binding.basePrice + (totalPages * binding.perPagePrice);
-      const jobBindCost = unitBindPrice * copies;
+      const a3BindMultiplier = (isA3 && binding.id !== 'staple' && binding.id !== 'none') ? 2 : 1;
+      const unitBindPrice = round5((binding.basePrice + (totalPages * binding.perPagePrice)) * a3BindMultiplier);
+      const jobBindCost = round5((binding.basePrice + (totalPages * binding.perPagePrice)) * copies * a3BindMultiplier);
 
       totalPrintGross += jobPrintCost;
+      totalFileServiceGross += fileServiceFee;
       totalBindGross += jobBindCost;
 
       return {
@@ -193,31 +268,43 @@ const App: React.FC = () => {
         originalB,
         originalC,
         isJobBw,
+        isA3,
+        isCartoncino,
+        isHighDef,
+        forcedHdForCartoncino,
+        effectiveQuality,
+        twoUp,
+        formatLabel,
+        qualityLabel,
+        paperLabel,
         totalPages,
         copies,
-        bwRate: bwRateA4,
-        colorRate: colorRateA4,
+        colUnit,
+        singleCopyBwCost: round5(singleCopyBwRaw),
+        singleCopyColorCost: round5(singleCopyColorRaw),
         singleCopyPrintCost,
+        totalBwCost: round5(totalBwRaw),
+        totalColorCost: round5(totalColorRaw),
         jobPrintCost,
+        fileServiceFee,
+        a3BindMultiplier,
         unitBindPrice,
         jobBindCost
       };
     });
 
-    const grossEstimateBeforeDiscounts = totalPrintGross + totalBindGross;
+    const totalPrintGrossRounded = round5(totalPrintGross);
+    const totalFileServiceGrossRounded = round5(totalFileServiceGross);
+    const totalBindGrossRounded = round5(totalBindGross);
+    const grossEstimateBeforeDiscounts = round5(totalPrintGrossRounded + totalFileServiceGrossRounded + totalBindGrossRounded);
 
     // --- LOGICA CONVENZIONE OXFORD ---
     if (isOxford) {
-      // 1. Sconto del 20% su tutti i preventivi
       const discount20Rate = CONVENZIONE_OXFORD_DISCOUNT;
-      const discountedTotalBeforeThreshold = grossEstimateBeforeDiscounts * (1 - discount20Rate);
+      const discountedTotalBeforeThreshold = round5(grossEstimateBeforeDiscounts * (1 - discount20Rate));
 
-      // 2. Soglia su totale già scontato: ordini superiori ai 60 euro
+      // Soglia su totale già scontato: ordini superiori ai 60 euro
       const isOver60 = discountedTotalBeforeThreshold >= CONVENZIONE_OXFORD_FREE_THRESHOLD;
-
-      // Se superati i 60 euro:
-      // - Rilegatura GRATIS (costo rilegature = 0)
-      // - Spedizione SDA GRATIS (costo spedizione = 0)
       const freeBindingsInConvention = isOver60;
       const freeShippingInConvention = isOver60;
 
@@ -228,14 +315,13 @@ const App: React.FC = () => {
 
       const jobDetails = preliminaryDetails.map(d => {
         const bindCost = freeBindingsInConvention ? 0 : d.jobBindCost;
-        const jobGross = d.jobPrintCost + bindCost;
-        const jobDiscount = jobGross * discount20Rate;
-        const jobFinalCost = jobGross - jobDiscount;
+        const jobGross = round5(d.jobPrintCost + d.fileServiceFee + bindCost);
+        const jobDiscount = round5(jobGross * discount20Rate);
+        const jobFinalCost = round5(Math.max(0, jobGross - jobDiscount));
 
         return {
           ...d,
           totalPrintCost: d.jobPrintCost,
-          unitBindPrice: d.unitBindPrice,
           totalBindCost: bindCost,
           isOmaggio: freeBindingsInConvention && d.binding.id !== 'none',
           freeBindingsCount: freeBindingsInConvention ? d.copies : 0,
@@ -246,18 +332,17 @@ const App: React.FC = () => {
         };
       });
 
-      const effectiveGross = totalPrintGross + (freeBindingsInConvention ? 0 : totalBindGross);
-      const totalConventionDiscount = effectiveGross * discount20Rate;
-      const netTotal = Math.max(0, (effectiveGross - totalConventionDiscount) + actualShippingCost);
-
-      const missingForOver60 = isOver60 ? 0 : Math.max(0, CONVENZIONE_OXFORD_FREE_THRESHOLD - discountedTotalBeforeThreshold);
+      const effectiveGross = round5(totalPrintGrossRounded + totalFileServiceGrossRounded + (freeBindingsInConvention ? 0 : totalBindGrossRounded));
+      const totalConventionDiscount = round5(effectiveGross * discount20Rate);
+      const netTotal = round5(Math.max(0, (effectiveGross - totalConventionDiscount) + actualShippingCost));
+      const missingForOver60 = isOver60 ? 0 : Math.max(0, round5(CONVENZIONE_OXFORD_FREE_THRESHOLD - discountedTotalBeforeThreshold));
 
       return {
-        isAllBw,
-        isColorBulk,
-        colorRateA4,
         grossTotal: grossEstimateBeforeDiscounts,
-        totalDiscounts: (freeBindingsInConvention ? totalBindGross : 0) + totalConventionDiscount,
+        totalPrintGross: totalPrintGrossRounded,
+        totalFileServiceCost: totalFileServiceGrossRounded,
+        totalBindGross: totalBindGrossRounded,
+        totalDiscounts: round5((freeBindingsInConvention ? totalBindGrossRounded : 0) + totalConventionDiscount),
         netTotal,
         totalCopies: jobs.reduce((acc, j) => acc + Math.max(1, safeNum(j.cps || 1)), 0),
         shippingCost: actualShippingCost,
@@ -270,37 +355,32 @@ const App: React.FC = () => {
       };
     }
 
-    // --- LOGICA STANDARD (senza convenzione) ---
-    // Promo rilegatura: ogni 15 euro di stampe per tutti i tipi di rilegatura
+    // --- LOGICA STANDARD 2027 (Omaggio rilegatura su singola copia) ---
     let grossTotal = 0;
     let totalDiscounts = 0;
     let netTotal = 0;
 
     const jobDetails = preliminaryDetails.map(d => {
       const binding = d.binding;
-      const promoThreshold = 15; // 15 euro per tutti i tipi di rilegatura
-      const hasPromo = binding.id !== 'none' && binding.id !== 'staple';
-      
-      // Calcolo: 1 rilegatura in omaggio ogni 15 euro di stampe nel documento
-      const freeBindingsCount = hasPromo ? Math.min(d.copies, Math.floor(d.jobPrintCost / promoThreshold)) : 0;
-      const isOmaggio = freeBindingsCount > 0;
-      const allOmaggio = freeBindingsCount >= d.copies;
-      const discount = freeBindingsCount * d.unitBindPrice;
-      const missingForPromo = (!allOmaggio && hasPromo)
-        ? Math.max(0, ((freeBindingsCount + 1) * promoThreshold) - d.jobPrintCost)
+      const hasPromo = binding.id !== 'none' && binding.promoThreshold > 0;
+      const isOmaggio = hasPromo && d.singleCopyPrintCost >= binding.promoThreshold;
+      const discount = isOmaggio ? d.jobBindCost : 0;
+      const missingForPromo = (hasPromo && !isOmaggio)
+        ? Math.max(0, round5(binding.promoThreshold - d.singleCopyPrintCost))
         : 0;
-      const jobFinalCost = Math.max(0, d.jobPrintCost + d.jobBindCost - discount);
+      const jobFinalCost = round5(Math.max(0, d.jobPrintCost + d.fileServiceFee + d.jobBindCost - discount));
 
-      grossTotal += (d.jobPrintCost + d.jobBindCost);
-      totalDiscounts += discount;
-      netTotal += jobFinalCost;
+      grossTotal = round5(grossTotal + d.jobPrintCost + d.fileServiceFee + d.jobBindCost);
+      totalDiscounts = round5(totalDiscounts + discount);
+      netTotal = round5(netTotal + jobFinalCost);
 
       return {
         ...d,
         totalPrintCost: d.jobPrintCost,
+        totalBindCost: round5(d.jobBindCost - discount),
         isOmaggio,
-        freeBindingsCount,
-        allOmaggio,
+        freeBindingsCount: isOmaggio ? d.copies : 0,
+        allOmaggio: isOmaggio,
         missingForPromo,
         discount,
         jobFinalCost
@@ -308,13 +388,13 @@ const App: React.FC = () => {
     });
 
     const standardShippingCost = deliveryMethod === 'spedizione_sda' ? SDA_SHIPPING_PRICE : 0;
-    netTotal += standardShippingCost;
+    netTotal = round5(netTotal + standardShippingCost);
 
     return {
-      isAllBw,
-      isColorBulk,
-      colorRateA4,
       grossTotal,
+      totalPrintGross: totalPrintGrossRounded,
+      totalFileServiceCost: totalFileServiceGrossRounded,
+      totalBindGross: totalBindGrossRounded,
       totalDiscounts,
       netTotal,
       totalCopies: jobs.reduce((acc, j) => acc + Math.max(1, safeNum(j.cps || 1)), 0),
@@ -348,7 +428,7 @@ const App: React.FC = () => {
           categoria: isOxford ? "CONVENZIONE OXFORD" : "STAMPE E RILEGATURE",
           totale: "0.00",
           copie: 0,
-          dettagli: `Accesso ${isOxford ? 'Convenzione Oxford College' : 'Preventivo Standard'}`,
+          dettagli: `Accesso ${isOxford ? 'Convenzione Oxford College' : 'Preventivo Standard 2027'}`,
           dispositivo: typeof navigator !== 'undefined' ? navigator.userAgent : '',
           risoluzione: typeof window !== 'undefined' ? `${window.screen.width}x${window.screen.height}` : '',
           lingua: typeof navigator !== 'undefined' ? navigator.language : 'it'
@@ -387,14 +467,11 @@ const App: React.FC = () => {
       }
 
       // 4. Se non ci sono fascicoli o tutti sono già compilati, creiamo il nuovo fascicolo con la rilegatura scelta
-      const newJob: PrintJob = {
+      const newJob = createDefaultJob({
         id: Date.now().toString(),
         name: `Fascicolo #${prev.length + 1}`,
-        bwPages: 0,
-        colorPages: 0,
-        cps: 1,
-        bindingId: bindingId
-      };
+        bindingId
+      });
       return [...prev, newJob];
     });
 
@@ -408,11 +485,11 @@ const App: React.FC = () => {
     }, 100);
   };
 
-  // Rilegaura consigliata automatica in base al numero di pagine
+  // Rilegatura consigliata automatica in base al numero di pagine
   const getRecommendedBinding = (totalPages: number): string => {
     if (totalPages <= 1) return 'none'; // Fogli sciolti per pagina singola
     if (totalPages < 30) {
-      // Sotto le 30 pagine: Spilla laterale (gratuita) o Opuscolo spillato
+      // Sotto le 30 pagine: Doppia Spilla Metallica o Opuscolo spillato
       return totalPages <= 15 ? 'staple' : 'stitch';
     }
     // Da 30 pagine in poi: Spirale in plastica (la più versatile e adatta ad ogni uso)
@@ -477,7 +554,7 @@ const App: React.FC = () => {
       const totalPages = counts.bw + counts.col;
       const recommendedBinding = getRecommendedBinding(totalPages);
 
-      newJobs.push({
+      newJobs.push(createDefaultJob({
         id: `${timestamp}-${idx}`,
         name: file.name.replace(/\.[^/.]+$/, ""),
         fileName: file.name,
@@ -486,7 +563,7 @@ const App: React.FC = () => {
         colorPages: counts.col,
         cps: 1,
         bindingId: recommendedBinding
-      });
+      }));
     }
 
     setJobs(prev => {
@@ -509,6 +586,10 @@ const App: React.FC = () => {
       setJobs(prev => prev.map(j => {
         if (j.id === id) {
           const recBinding = getRecommendedBinding(totalPages);
+          const nextQuality: PrintQuality =
+            j.paperType === 'cartoncino' && counts.col > 0 && !j.isBwOnly
+              ? '1200'
+              : j.quality;
           return {
             ...j,
             bwPages: counts.bw,
@@ -516,7 +597,8 @@ const App: React.FC = () => {
             fileName: file.name,
             file,
             name: file.name.replace(/\.[^/.]+$/, ""),
-            bindingId: (!j.bindingId || j.bindingId === 'plastic') ? recBinding : j.bindingId
+            bindingId: (!j.bindingId || j.bindingId === 'plastic') ? recBinding : j.bindingId,
+            quality: nextQuality
           };
         }
         return j;
@@ -548,6 +630,15 @@ const App: React.FC = () => {
       bwPages: d.b,
       colorPages: d.c,
       cps: d.copies,
+      format: d.job.format || 'A4',
+      paperLabel: d.paperLabel,
+      qualityLabel: d.qualityLabel,
+      isBwOnly: !!d.isJobBw,
+      twoUp: !!d.twoUp,
+      fileServiceFee: d.fileServiceFee,
+      costoStampa: d.jobPrintCost,
+      costoRilegatura: d.totalBindCost,
+      scontoRilegatura: d.discount,
       costoSubtotale: d.jobFinalCost
     }));
 
@@ -594,10 +685,16 @@ const App: React.FC = () => {
               name: d.job.name,
               fileName: d.job.fileName,
               rilegatura: d.binding.title,
+              rilegaturaId: d.binding.id,
               isOmaggio: !!d.isOmaggio,
               bwPages: d.b,
               colorPages: d.c,
               isBwOnly: !!d.isJobBw,
+              twoUp: !!d.twoUp,
+              format: d.formatLabel,
+              paperLabel: d.paperLabel,
+              qualityLabel: d.qualityLabel,
+              fileServiceFee: d.fileServiceFee,
               cps: d.copies,
               costoSubtotale: d.jobFinalCost
             }))
@@ -663,7 +760,14 @@ const App: React.FC = () => {
       try {
         const dettagliLavori = calculated.jobDetails.map((d, idx) => {
           const promoInfo = d.isOmaggio ? " [RILEGATURA OMAGGIO]" : "";
-          return `#${idx + 1} ${d.job.name}: ${d.copies} copie | ${d.binding.title}${promoInfo} | B&N: ${d.b} | Colore: ${d.c} | Subtotale: ${fmt(d.jobFinalCost)}`;
+          const opts = [
+            d.formatLabel,
+            d.qualityLabel,
+            d.paperLabel,
+            d.isJobBw ? "Tutto B&N" : null,
+            d.twoUp ? "2 pag. su 1" : null
+          ].filter(Boolean).join(', ');
+          return `#${idx + 1} ${d.job.name} (${opts}): ${d.copies} copie | ${d.binding.title}${promoInfo} | B&N: ${d.b} | Colore: ${d.c} | File: ${fmt(d.fileServiceFee)} | Subtotale: ${fmt(d.jobFinalCost)}`;
         }).join('; ');
 
         const payload = {
@@ -704,8 +808,8 @@ const App: React.FC = () => {
 
     const width = 760;
     const headerHeight = 330;
-    const itemHeight = 150;
-    const footerHeight = 390;
+    const itemHeight = 195;
+    const footerHeight = 420;
     const height = headerHeight + (calculated.jobDetails.length * itemHeight) + footerHeight;
 
     canvas.width = width;
@@ -742,7 +846,7 @@ const App: React.FC = () => {
     ctx.font = 'bold 13px sans-serif';
     ctx.fillStyle = isOxford ? '#059669' : '#64748B';
     ctx.fillText(
-      isOxford ? 'CONVENZIONE RISERVATA • SCONTO 20% ATTIVO' : 'CENTRO STAMPE E RILEGATURE DIGITALI', 
+      isOxford ? 'CONVENZIONE RISERVATA • LISTINO 2027 • SCONTO 20%' : 'CENTRO STAMPE E RILEGATURE DIGITALI • LISTINO 2027', 
       width / 2, 
       188
     );
@@ -787,31 +891,61 @@ const App: React.FC = () => {
     let curY = 345;
     calculated.jobDetails.forEach((d, idx) => {
       ctx.textAlign = 'left';
-      ctx.font = 'bold 18px sans-serif';
+      ctx.font = 'bold 17px sans-serif';
       ctx.fillStyle = '#1E3A8A';
       ctx.fillText(`#${idx + 1} ${d.job.name.toUpperCase()}`, 45, curY);
 
       ctx.textAlign = 'right';
-      ctx.font = 'bold 20px sans-serif';
+      ctx.font = 'bold 19px sans-serif';
       ctx.fillStyle = '#0F172A';
       ctx.fillText(fmt(d.jobFinalCost), width - 45, curY);
 
+      // Riga opzioni stampa
       ctx.textAlign = 'left';
-      ctx.font = '14px sans-serif';
-      ctx.fillStyle = '#334155';
-      const promoText = d.isOmaggio ? " (IN OMAGGIO)" : "";
-      ctx.fillText(`• Rilegatura: ${d.binding.title.toUpperCase()}${promoText} (${fmt(d.unitBindPrice)} cad.)`, 55, curY + 28);
-      ctx.fillText(`• Copie: ${d.copies}  |  Pagg. B&N: ${d.b} (${fmt(d.b * d.bwRate)})  |  Pagg. Colore: ${d.c} (${fmt(d.c * d.colorRate)})`, 55, curY + 52);
+      ctx.font = 'bold 13px sans-serif';
+      ctx.fillStyle = '#475569';
+      const extraFlags = [
+        d.isJobBw ? 'Tutto B&N' : null,
+        d.twoUp ? '2 pagine su 1' : null
+      ].filter(Boolean).join(' • ');
+      ctx.fillText(
+        `• ${d.formatLabel}  |  ${d.qualityLabel}  |  ${d.paperLabel}${extraFlags ? `  |  ${extraFlags}` : ''}`,
+        55,
+        curY + 28
+      );
 
+      // Riga rilegatura
+      ctx.font = '13px sans-serif';
+      ctx.fillStyle = '#334155';
+      const a3Tag = d.a3BindMultiplier === 2 ? ' [A3 ×2]' : '';
+      const promoText = d.isOmaggio ? ` (IN OMAGGIO -${fmt(d.discount)})` : '';
+      ctx.fillText(
+        `• Rilegatura: ${d.binding.title.toUpperCase()}${a3Tag}${promoText} (${fmt(d.unitBindPrice)} cad.)`,
+        55,
+        curY + 54
+      );
+
+      // Riga copie e pagine
+      ctx.fillText(
+        `• Copie: x${d.copies}  |  Facciate B&N: ${d.b} (${fmt(d.totalBwCost)})  |  Facciate Colore: ${d.c} (${fmt(d.totalColorCost)})`,
+        55,
+        curY + 80
+      );
+
+      // Riga dettaglio importi + servizio gestione file
       ctx.font = 'italic 12px sans-serif';
       ctx.fillStyle = '#64748B';
-      ctx.fillText(`Subtotale stampe: ${fmt(d.totalPrintCost)} | Rilegatura: ${fmt(d.totalBindCost)}`, 55, curY + 74);
+      ctx.fillText(
+        `Stampe: ${fmt(d.totalPrintCost)}  |  Rilegatura: ${fmt(d.totalBindCost)}  |  Servizio gestione file: ${fmt(d.fileServiceFee)}`,
+        55,
+        curY + 106
+      );
 
       if (idx < calculated.jobDetails.length - 1) {
         ctx.beginPath();
         ctx.setLineDash([4, 4]);
-        ctx.moveTo(45, curY + 98);
-        ctx.lineTo(width - 45, curY + 98);
+        ctx.moveTo(45, curY + 145);
+        ctx.lineTo(width - 45, curY + 145);
         ctx.strokeStyle = '#CBD5E1';
         ctx.lineWidth = 1;
         ctx.stroke();
@@ -821,7 +955,7 @@ const App: React.FC = () => {
       curY += itemHeight;
     });
 
-    curY += 15;
+    curY += 10;
     ctx.beginPath();
     ctx.moveTo(35, curY);
     ctx.lineTo(width - 35, curY);
@@ -829,11 +963,14 @@ const App: React.FC = () => {
     ctx.lineWidth = 2.5;
     ctx.stroke();
 
-    curY += 35;
+    curY += 34;
     ctx.textAlign = 'left';
-    ctx.font = 'bold 15px sans-serif';
+    ctx.font = 'bold 14px sans-serif';
     ctx.fillStyle = '#334155';
-    ctx.fillText(`COPIE TOTALI: ${calculated.totalCopies}`, 45, curY);
+    ctx.fillText(`COPIE TOTALI: ${calculated.totalCopies}  •  FASCICOLI: ${jobs.length}`, 45, curY);
+
+    curY += 24;
+    ctx.fillText(`SERVIZIO GESTIONE FILE: ${fmt(calculated.totalFileServiceCost)} (${jobs.length} × € 0,30)`, 45, curY);
 
     // Consegna
     curY += 24;
@@ -857,7 +994,7 @@ const App: React.FC = () => {
     }
 
     ctx.textAlign = 'right';
-    ctx.font = 'black 30px sans-serif';
+    ctx.font = 'bold 30px sans-serif';
     ctx.fillStyle = '#059669';
     ctx.fillText(`TOTALE: ${fmt(calculated.netTotal)}`, width - 45, curY);
 
@@ -931,8 +1068,8 @@ const App: React.FC = () => {
 
   const getWhatsAppMessage = () => {
     let msg = isOxford 
-      ? `Ciao, vorrei confermare questo preventivo in *CONVENZIONE OXFORD COLLEGE MITA*:\n\n`
-      : `Ciao SUDPEN, vorrei confermare questo preventivo per stampe e rilegature:\n\n`;
+      ? `Ciao, vorrei confermare questo preventivo in *CONVENZIONE OXFORD COLLEGE MITA* (Listino 2027):\n\n`
+      : `Ciao SUDPEN, vorrei confermare questo preventivo per stampe e rilegature (Listino 2027):\n\n`;
 
     if (customer.trim()) {
       msg += `👤 *Cliente:* ${customer.trim()}\n`;
@@ -944,18 +1081,25 @@ const App: React.FC = () => {
       msg += `\n`;
     }
 
-    if (isAllBw) {
-      msg += `🖨️ *Opzione:* TUTTO IN BIANCO E NERO (pagine a colori conteggiate in B&N)\n\n`;
-    }
-
     calculated.jobDetails.forEach((d, idx) => {
-      const promoInfo = d.isOmaggio ? " 🎁 *(RILEGATURA IN OMAGGIO)*" : "";
+      const a3BindInfo = d.a3BindMultiplier === 2 ? ' (A3 ×2)' : '';
+      const promoInfo = d.isOmaggio ? ` 🎁 *(IN OMAGGIO -${fmt(d.discount)})*` : '';
+      const activeOpts = [
+        d.isJobBw ? 'Tutto B&N' : null,
+        d.twoUp ? '2 pagine su 1' : null
+      ].filter(Boolean);
+
       msg += `📄 *DOCUMENTO #${idx + 1}: ${d.job.name.toUpperCase()}*\n`;
-      msg += `• Rilegatura: *${d.binding.title}*${promoInfo}\n`;
-      msg += `• Copie: *x${d.copies}*\n`;
-      msg += `• Pagine B&N: ${d.b} (${fmt(d.b * d.bwRate)})\n`;
-      msg += `• Pagine Colore: ${d.c} (${fmt(d.c * d.colorRate)})\n`;
-      msg += `• Subtotale: *${fmt(d.jobFinalCost)}*\n\n`;
+      msg += `• Formato: *${d.formatLabel}* | Qualità: *${d.qualityLabel}*\n`;
+      msg += `• Supporto: *${d.paperLabel}*\n`;
+      if (activeOpts.length > 0) {
+        msg += `• Opzioni attive: *${activeOpts.join(', ')}*\n`;
+      }
+      msg += `• Copie: *x${d.copies}* | Pagine B&N: *${d.b}* (${fmt(d.totalBwCost)}) | Pagine Colore: *${d.c}* (${fmt(d.totalColorCost)})\n`;
+      msg += `• Costo stampe: *${fmt(d.jobPrintCost)}*\n`;
+      msg += `• Rilegatura: *${d.binding.title}*${a3BindInfo}${promoInfo} (${fmt(d.totalBindCost)})\n`;
+      msg += `• Servizio gestione file: *+${fmt(d.fileServiceFee)}*\n`;
+      msg += `• Subtotale fascicolo: *${fmt(d.jobFinalCost)}*\n\n`;
     });
 
     msg += `📦 *Modalità Consegna:* ${deliveryMethod === 'spedizione_sda' ? 'Spedizione Corriere Espresso SDA' : 'Ritiro in sede Ostuni'}\n`;
@@ -1088,11 +1232,11 @@ const App: React.FC = () => {
               </div>
 
               {/* Corpo Scorrevole Carrello */}
-              <div className="p-4 sm:p-6 overflow-y-auto space-y-4 flex-1">
+              <div className="p-4 sm:p-6 overflow-y-auto space-y-4 flex-1 bg-yellow-50/40">
                 {jobs.length === 0 ? (
                   /* Stato Carrello Vuoto */
                   <div className="py-12 text-center space-y-4">
-                    <div className="w-16 h-16 mx-auto rounded-3xl bg-slate-100 flex items-center justify-center text-slate-400">
+                    <div className="w-16 h-16 mx-auto rounded-3xl bg-yellow-100/70 flex items-center justify-center text-amber-600">
                       <ShoppingCart size={32} />
                     </div>
                     <div className="space-y-1">
@@ -1118,7 +1262,7 @@ const App: React.FC = () => {
                     {/* Lista Fascicoli nel Carrello */}
                     <div className="space-y-3">
                       <div className="flex justify-between items-center">
-                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                        <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">
                           Fascicoli Configurati ({jobs.length})
                         </span>
                         <button
@@ -1127,14 +1271,11 @@ const App: React.FC = () => {
                             setIsCartOpen(false);
                             setIsStarted(true);
                             setCurrentStep(1);
-                            const newJob: PrintJob = {
+                            const newJob = createDefaultJob({
                               id: Date.now().toString(),
                               name: `Fascicolo #${jobs.length + 1}`,
-                              bwPages: 0,
-                              colorPages: 0,
-                              cps: 1,
                               bindingId: 'plastic'
-                            };
+                            });
                             setJobs(prev => [...prev, newJob]);
                           }}
                           className="text-[10px] font-black uppercase text-emerald-700 hover:text-emerald-800 flex items-center gap-1 cursor-pointer"
@@ -1146,7 +1287,7 @@ const App: React.FC = () => {
                       {calculated.jobDetails.map((d, idx) => (
                         <div 
                           key={d.job.id} 
-                          className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3 shadow-xs hover:border-slate-300 transition-colors"
+                          className="bg-yellow-50/70 border border-yellow-200 rounded-2xl p-4 space-y-3 shadow-xs hover:border-yellow-300 transition-colors"
                         >
                           <div className="flex justify-between items-start gap-2">
                             <div className="space-y-0.5 min-w-0">
@@ -1155,20 +1296,20 @@ const App: React.FC = () => {
                                   #{idx + 1} {d.job.name}
                                 </span>
                                 {d.job.fileName && (
-                                  <span className="text-[9px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-mono truncate max-w-[110px]">
+                                  <span className="text-[9px] bg-yellow-100/80 text-slate-700 px-1.5 py-0.5 rounded font-mono truncate max-w-[110px]">
                                     {d.job.fileName}
                                   </span>
                                 )}
                               </div>
                               <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                                <span className="text-[10px] text-slate-400 font-bold uppercase">Rilegatura:</span>
+                                <span className="text-[10px] text-slate-500 font-bold uppercase">Rilegatura:</span>
                                 <select
                                   value={d.job.bindingId}
                                   onChange={e => {
                                     const newBid = e.target.value;
-                                    setJobs(prev => prev.map(j => j.id === d.job.id ? { ...j, bindingId: newBid } : j));
+                                    updateJobOptions(d.job.id, { bindingId: newBid });
                                   }}
-                                  className="text-[11px] font-black text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg px-2 py-0.5 focus:outline-none cursor-pointer"
+                                  className="text-[11px] font-black text-slate-800 bg-white hover:bg-yellow-50 border border-yellow-300 rounded-lg px-2 py-0.5 focus:outline-none cursor-pointer"
                                 >
                                   {BINDING_TYPES.map(bt => (
                                     <option key={bt.id} value={bt.id}>
@@ -1176,6 +1317,11 @@ const App: React.FC = () => {
                                     </option>
                                   ))}
                                 </select>
+                                {d.a3BindMultiplier === 2 && (
+                                  <span className="text-[9px] font-black uppercase bg-amber-100 text-amber-900 border border-amber-300 px-1.5 py-0.5 rounded-md">
+                                    A3 ×2
+                                  </span>
+                                )}
                               </div>
                             </div>
 
@@ -1193,28 +1339,143 @@ const App: React.FC = () => {
                             </button>
                           </div>
 
-                          {/* Dettagli Pagine, Costi & Switch Tutto Bianco e Nero (posizionato come da freccia) */}
-                          <div className="flex items-center justify-between gap-3 text-[11px] bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                          {/* Opzioni Stampa 2027 modificabili nel Carrello */}
+                          <div className="bg-white/80 border border-yellow-200/90 rounded-xl p-2.5 space-y-2 text-[10px]">
+                            <div className="grid grid-cols-2 gap-2">
+                              {/* Formato A4 / A3 */}
+                              <div className="space-y-1">
+                                <span className="font-black uppercase text-slate-500 text-[9px] block">Formato</span>
+                                <div className="grid grid-cols-2 gap-1">
+                                  {(['A4', 'A3'] as PrintFormat[]).map(f => (
+                                    <button
+                                      key={f}
+                                      type="button"
+                                      onClick={() => updateJobOptions(d.job.id, { format: f })}
+                                      className={`py-1 rounded-lg font-black uppercase transition-colors cursor-pointer ${
+                                        d.formatLabel === f
+                                          ? 'bg-slate-900 text-white'
+                                          : 'bg-yellow-50 text-slate-600 border border-yellow-200 hover:bg-yellow-100'
+                                      }`}
+                                    >
+                                      {f}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Qualità 600 / 1200 dpi */}
+                              <div className="space-y-1">
+                                <span className="font-black uppercase text-slate-500 text-[9px] block">Qualità</span>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={d.forcedHdForCartoncino}
+                                    onClick={() => updateJobOptions(d.job.id, { quality: '600' })}
+                                    className={`py-1 rounded-lg font-black uppercase transition-colors ${
+                                      !d.isHighDef
+                                        ? 'bg-slate-900 text-white cursor-pointer'
+                                        : d.forcedHdForCartoncino
+                                          ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
+                                          : 'bg-yellow-50 text-slate-600 border border-yellow-200 hover:bg-yellow-100 cursor-pointer'
+                                    }`}
+                                    title={d.forcedHdForCartoncino ? 'Colori su cartoncino disponibili solo in 1200 dpi' : 'Standard 600 dpi'}
+                                  >
+                                    600 dpi
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateJobOptions(d.job.id, { quality: '1200' })}
+                                    className={`py-1 rounded-lg font-black uppercase transition-colors cursor-pointer ${
+                                      d.isHighDef
+                                        ? 'bg-amber-600 text-white'
+                                        : 'bg-yellow-50 text-slate-600 border border-yellow-200 hover:bg-yellow-100'
+                                    }`}
+                                  >
+                                    1200 dpi
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Supporto Carta / Cartoncino */}
+                            <div className="space-y-1">
+                              <span className="font-black uppercase text-slate-500 text-[9px] block">Supporto</span>
+                              <div className="grid grid-cols-2 gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => updateJobOptions(d.job.id, { paperType: 'carta' })}
+                                  className={`py-1 px-2 rounded-lg font-black uppercase transition-colors cursor-pointer truncate ${
+                                    !d.isCartoncino
+                                      ? 'bg-slate-900 text-white'
+                                      : 'bg-yellow-50 text-slate-600 border border-yellow-200 hover:bg-yellow-100'
+                                  }`}
+                                >
+                                  {d.isHighDef && !d.isCartoncino ? 'Carta 100gr' : 'Carta 80gr'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => updateJobOptions(d.job.id, { paperType: 'cartoncino' })}
+                                  className={`py-1 px-2 rounded-lg font-black uppercase transition-colors cursor-pointer truncate ${
+                                    d.isCartoncino
+                                      ? 'bg-slate-900 text-white'
+                                      : 'bg-yellow-50 text-slate-600 border border-yellow-200 hover:bg-yellow-100'
+                                  }`}
+                                >
+                                  Cartoncino 200/300g
+                                </button>
+                              </div>
+                              {d.forcedHdForCartoncino && (
+                                <p className="text-[9px] text-amber-800 font-bold pt-0.5">
+                                  Colori su cartoncino: Alta Definizione 1200 dpi attiva automaticamente.
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Toggle 2 Pagine su 1 */}
+                            <div className="flex items-center justify-between pt-1 border-t border-yellow-100">
+                              <div>
+                                <span className="font-black uppercase text-slate-700 text-[9px] block">2 Pagine su 1</span>
+                                <span className="text-[9px] text-slate-500">
+                                  {d.twoUp ? `Facciate dimezzate: ${d.originalB + d.originalC} → ${d.totalPages}` : 'Dimezza le facciate (arrotondato per eccesso)'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={d.twoUp}
+                                onClick={() => updateJobOptions(d.job.id, { twoUp: !d.twoUp })}
+                                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${d.twoUp ? 'bg-emerald-600' : 'bg-slate-300'}`}
+                                title="Attiva/Disattiva 2 pagine su 1"
+                              >
+                                <span
+                                  className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${d.twoUp ? 'translate-x-4' : 'translate-x-0'}`}
+                                />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Dettagli Pagine, Costi & Switch Tutto Bianco e Nero */}
+                          <div className="flex items-center justify-between gap-3 text-[11px] bg-yellow-100/60 p-2.5 rounded-xl border border-yellow-200/80">
                             <div className="min-w-0 flex-1">
-                              <span className="text-slate-400 block text-[9px] font-black uppercase">Pagine B&N</span>
+                              <span className="text-slate-500 block text-[9px] font-black uppercase">Pagine B&N</span>
                               <span className="font-bold text-slate-800 text-xs">{d.b} pag</span>
-                              <span className="text-[10px] text-slate-500 block">{fmt(d.b * d.bwRate)}</span>
+                              <span className="text-[10px] text-slate-600 block">{fmt(d.totalBwCost)}</span>
                             </div>
 
                             <div className="min-w-0 flex-1">
-                              <span className="text-slate-400 block text-[9px] font-black uppercase">Pagine Colore</span>
+                              <span className="text-slate-500 block text-[9px] font-black uppercase">Pagine Colore</span>
                               <span className="font-bold text-slate-800 text-xs">{d.c} pag</span>
-                              <span className="text-[10px] text-slate-500 block">
+                              <span className="text-[10px] text-slate-600 block">
                                 {d.isJobBw && (d.originalC || 0) > 0 ? (
                                   <span className="text-slate-400 line-through">era {d.originalC} col.</span>
                                 ) : (
-                                  fmt(d.c * d.colorRate)
+                                  fmt(d.totalColorCost)
                                 )}
                               </span>
                             </div>
 
-                            {/* Toggle Tutto B&N posizionato sul lato destro del box come indicato dalla freccia */}
-                            <div className="flex flex-col items-end justify-center shrink-0 pl-3 border-l border-slate-200/80">
+                            {/* Toggle Tutto B&N posizionato sul lato destro del box */}
+                            <div className="flex flex-col items-end justify-center shrink-0 pl-3 border-l border-yellow-300/80">
                               <span className="text-[9px] font-black uppercase tracking-wider text-slate-700 mb-1">
                                 Tutto B&N
                               </span>
@@ -1222,9 +1483,7 @@ const App: React.FC = () => {
                                 type="button"
                                 role="switch"
                                 aria-checked={d.isJobBw}
-                                onClick={() => {
-                                  setJobs(prev => prev.map(job => job.id === d.job.id ? { ...job, isBwOnly: !d.isJobBw } : job));
-                                }}
+                                onClick={() => updateJobOptions(d.job.id, { isBwOnly: !d.isJobBw })}
                                 className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${d.isJobBw ? 'bg-slate-900' : 'bg-slate-300'}`}
                                 title="Attiva/Disattiva tutto in bianco e nero"
                               >
@@ -1235,28 +1494,43 @@ const App: React.FC = () => {
                             </div>
                           </div>
 
-                          {/* Banner Omaggio per Fascicolo */}
+                          {/* Dettaglio Servizio gestione file */}
+                          <div className="flex items-center justify-between text-[10px] text-slate-600 px-1">
+                            <span className="font-semibold">Servizio gestione file:</span>
+                            <span className="font-bold text-slate-800">+{fmt(d.fileServiceFee)}</span>
+                          </div>
+
+                          {/* Banner Omaggio / Soglia Singola Copia per Fascicolo */}
                           {d.isOmaggio && (
                             <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase flex items-center justify-between">
                               <span className="flex items-center gap-1">
                                 <Gift size={12} className="text-emerald-600" />
-                                {d.allOmaggio ? 'Rilegatura in Omaggio!' : `${d.freeBindingsCount} Rilegatur${d.freeBindingsCount > 1 ? 'e' : 'a'} Omaggio!`}
+                                Rilegatura in Omaggio!
                               </span>
                               <span className="font-black">-{fmt(d.discount)}</span>
                             </div>
                           )}
+                          {!d.isOmaggio && d.missingForPromo > 0 && !isOxford && (
+                            <div className="bg-emerald-50/70 border border-emerald-200/70 text-emerald-800 px-2.5 py-1 rounded-lg text-[10px] font-medium flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-1 shrink-0 font-bold">
+                                <Gift size={11} className="text-emerald-600" />
+                                Omaggio ({fmt(d.binding.promoThreshold)}/copia):
+                              </span>
+                              <span className="text-right">mancano <strong>{fmt(d.missingForPromo)}</strong> / copia</span>
+                            </div>
+                          )}
 
                           {/* Controlli Copie e Subtotale Fascicolo */}
-                          <div className="flex items-center justify-between pt-1 border-t border-slate-100">
+                          <div className="flex items-center justify-between pt-1 border-t border-yellow-200/70">
                             <div className="flex items-center gap-2">
-                              <span className="text-[10px] font-black uppercase text-slate-400">Copie:</span>
-                              <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50 h-7">
+                              <span className="text-[10px] font-black uppercase text-slate-500">Copie:</span>
+                              <div className="flex items-center border border-yellow-300 rounded-lg overflow-hidden bg-white h-7">
                                 <button
                                   type="button"
                                   onClick={() => {
                                     setJobs(prev => prev.map(j => j.id === d.job.id ? { ...j, cps: Math.max(1, (j.cps || 1) - 1) } : j));
                                   }}
-                                  className="w-7 h-full flex items-center justify-center text-slate-600 hover:bg-slate-200 active:bg-slate-300 cursor-pointer"
+                                  className="w-7 h-full flex items-center justify-center text-slate-600 hover:bg-yellow-100 active:bg-yellow-200 cursor-pointer"
                                   aria-label="Diminuisci copie"
                                 >
                                   <Minus size={12} />
@@ -1269,7 +1543,7 @@ const App: React.FC = () => {
                                   onClick={() => {
                                     setJobs(prev => prev.map(j => j.id === d.job.id ? { ...j, cps: (j.cps || 1) + 1 } : j));
                                   }}
-                                  className="w-7 h-full flex items-center justify-center text-slate-600 hover:bg-slate-200 active:bg-slate-300 cursor-pointer"
+                                  className="w-7 h-full flex items-center justify-center text-slate-600 hover:bg-yellow-100 active:bg-yellow-200 cursor-pointer"
                                   aria-label="Aumenta copie"
                                 >
                                   <Plus size={12} />
@@ -1278,7 +1552,7 @@ const App: React.FC = () => {
                             </div>
 
                             <div className="text-right">
-                              <span className="text-[10px] font-black uppercase text-slate-400 block">Subtotale</span>
+                              <span className="text-[10px] font-black uppercase text-slate-500 block">Subtotale</span>
                               <span className="font-black text-sm text-slate-900">
                                 {fmt(d.jobFinalCost)}
                               </span>
@@ -1289,17 +1563,23 @@ const App: React.FC = () => {
                     </div>
 
                     {/* Riepilogo Spesa & Sconti nel Carrello */}
-                    <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 space-y-2 text-xs">
+                    <div className="bg-yellow-50/90 rounded-2xl p-4 border border-yellow-200 space-y-2 text-xs">
                       <div className="flex justify-between items-center text-slate-600">
                         <span>Totale Stampe:</span>
                         <span className="font-bold text-slate-800">
-                          {fmt(calculated.jobDetails.reduce((acc, d) => acc + d.jobPrintCost, 0))}
+                          {fmt(calculated.totalPrintGross)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center text-slate-600">
+                        <span>Servizio Gestione File ({jobs.length} × € 0,30):</span>
+                        <span className="font-bold text-slate-800">
+                          {fmt(calculated.totalFileServiceCost)}
                         </span>
                       </div>
                       <div className="flex justify-between items-center text-slate-600">
                         <span>Totale Rilegature:</span>
                         <span className="font-bold text-slate-800">
-                          {fmt(calculated.jobDetails.reduce((acc, d) => acc + d.jobBindCost, 0))}
+                          {fmt(calculated.totalBindGross)}
                         </span>
                       </div>
                       {deliveryMethod === 'spedizione_sda' && (
@@ -1324,10 +1604,10 @@ const App: React.FC = () => {
                         )
                       )}
 
-                      <div className="pt-2 border-t border-slate-200 flex justify-between items-center">
+                      <div className="pt-2 border-t border-yellow-200 flex justify-between items-center">
                         <div>
                           <span className="font-black uppercase text-slate-900 text-xs block">Totale Carrello:</span>
-                          <span className="text-[10px] text-slate-400 font-medium">IVA inclusa</span>
+                          <span className="text-[10px] text-slate-500 font-medium">IVA inclusa • Arrotondato ai 5 cent</span>
                         </div>
                         <span className="text-2xl font-black text-emerald-700">
                           {fmt(calculated.netTotal)}
@@ -1336,7 +1616,7 @@ const App: React.FC = () => {
                     </div>
 
                     {/* BOX CONSEGNA: Spostato sul fondo del modale (sotto il totale) */}
-                    <div className="bg-slate-50 rounded-2xl p-3.5 border border-slate-200 space-y-2.5">
+                    <div className="bg-yellow-50/90 rounded-2xl p-3.5 border border-yellow-200 space-y-2.5">
                       <div className="flex items-center justify-between text-xs flex-wrap gap-2">
                         <span className="font-bold text-slate-700 uppercase text-[10px] tracking-wider flex items-center gap-1.5">
                           <Truck size={13} className="text-slate-500" />
@@ -1349,7 +1629,7 @@ const App: React.FC = () => {
                             className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-xl text-[10px] font-black uppercase transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                               deliveryMethod === 'spedizione_sda' 
                                 ? (isOxford ? 'bg-amber-600 text-white shadow-xs' : 'bg-emerald-600 text-white shadow-xs')
-                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                                : 'bg-white text-slate-600 border border-yellow-200 hover:bg-yellow-100/60'
                             }`}
                           >
                             <Truck size={12} />
@@ -1361,7 +1641,7 @@ const App: React.FC = () => {
                             className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-xl text-[10px] font-black uppercase transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                               deliveryMethod === 'ritiro' 
                                 ? (isOxford ? 'bg-amber-600 text-white shadow-xs' : 'bg-emerald-600 text-white shadow-xs')
-                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                                : 'bg-white text-slate-600 border border-yellow-200 hover:bg-yellow-100/60'
                             }`}
                           >
                             <Store size={12} />
@@ -1377,7 +1657,7 @@ const App: React.FC = () => {
                             value={shippingAddress}
                             onChange={e => setShippingAddress(e.target.value)}
                             placeholder="Indirizzo e CAP per la spedizione SDA (facoltativo)"
-                            className="w-full h-9 px-3 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+                            className="w-full h-9 px-3 bg-white border border-yellow-200 rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-amber-400"
                           />
                         </div>
                       )}
@@ -1388,7 +1668,7 @@ const App: React.FC = () => {
 
               {/* Footer Azioni Carrello (Fuso con Riepilogo Stampe e Rilegature) */}
               {jobs.length > 0 && (
-                <div className="p-4 sm:p-5 bg-gray-50 border-t border-slate-200 space-y-2 shrink-0">
+                <div className="p-4 sm:p-5 bg-yellow-50/80 border-t border-yellow-200 space-y-2 shrink-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -1430,7 +1710,7 @@ const App: React.FC = () => {
                       onClick={() => {
                         saveReceiptPng();
                       }}
-                      className="h-10 bg-slate-100 hover:bg-slate-200 text-slate-800 font-black text-[10px] uppercase rounded-xl border border-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                      className="h-10 bg-white hover:bg-yellow-100/70 text-slate-800 font-black text-[10px] uppercase rounded-xl border border-yellow-200 flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <Download size={12} /> PNG
                     </button>
@@ -1443,7 +1723,7 @@ const App: React.FC = () => {
                       setIsStarted(true);
                       setCurrentStep(1);
                     }}
-                    className="w-full h-9 bg-white hover:bg-slate-100 text-slate-600 font-bold text-[10px] uppercase rounded-xl border border-slate-200 transition-colors cursor-pointer"
+                    className="w-full h-9 bg-white hover:bg-yellow-100/60 text-slate-600 font-bold text-[10px] uppercase rounded-xl border border-yellow-200 transition-colors cursor-pointer"
                   >
                     Modifica Pagine e Copie
                   </button>
@@ -1554,7 +1834,7 @@ const App: React.FC = () => {
                   /* Form Inserimento Dati */
                   <>
                     {/* Riepilogo Veloce Spesa */}
-                    <div className="bg-slate-50 rounded-2xl p-3 border border-slate-200/90 flex justify-between items-center text-xs">
+                    <div className="bg-yellow-50/90 rounded-2xl p-3 border border-yellow-200 flex justify-between items-center text-xs">
                       <div>
                         <span className="font-bold text-slate-500 uppercase text-[10px] block">Riepilogo:</span>
                         <span className="font-black text-slate-800">
@@ -1769,6 +2049,7 @@ const App: React.FC = () => {
                 <img 
                   src={selectedBindingDetail.imageUrl} 
                   alt={selectedBindingDetail.title} 
+                  referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
                 <button 
@@ -1794,9 +2075,15 @@ const App: React.FC = () => {
 
                 <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-150 space-y-2 text-xs">
                   <div className="flex justify-between items-center text-slate-700">
-                    <span className="font-bold">Tariffa base:</span>
+                    <span className="font-bold">Tariffa base (A4):</span>
                     <span className="font-black text-brandBlue">{selectedBindingDetail.priceInfo}</span>
                   </div>
+                  {selectedBindingDetail.basePrice > 0 && selectedBindingDetail.id !== 'staple' && (
+                    <div className="flex justify-between items-center text-slate-700">
+                      <span className="font-bold">Formato A3:</span>
+                      <span className="font-bold text-slate-800">Tariffa rilegatura ×2</span>
+                    </div>
+                  )}
                   {isOxford ? (
                     <div className="flex justify-between items-center text-emerald-800 bg-emerald-100/60 p-2.5 rounded-xl border border-emerald-200">
                       <span className="font-bold flex items-center gap-1.5">
@@ -1810,7 +2097,7 @@ const App: React.FC = () => {
                         <span className="font-bold flex items-center gap-1">
                           <Gift size={14} /> Soglia Omaggio:
                         </span>
-                        <span className="font-black">Da {fmt(selectedBindingDetail.promoThreshold)} di stampe</span>
+                        <span className="font-black">Da {fmt(selectedBindingDetail.promoThreshold)} / copia</span>
                       </div>
                     )
                   )}
@@ -2008,6 +2295,7 @@ const App: React.FC = () => {
                       <img 
                         src={b.imageUrl} 
                         alt={b.title} 
+                        referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                         loading="lazy"
                       />
@@ -2034,8 +2322,8 @@ const App: React.FC = () => {
                         </p>
                       </div>
 
-                      {/* Promo Rilegatura Gratuita per rilegature a pagamento (plastica, metallo, brossura, opuscolo) */}
-                      {['plastic', 'metal', 'thermal', 'stitch'].includes(b.id) && (
+                      {/* Promo Rilegatura Gratuita per rilegature con soglia omaggio su singola copia */}
+                      {b.promoThreshold > 0 && (
                         <div className="p-2.5 bg-gradient-to-r from-emerald-500/10 via-emerald-500/15 to-emerald-500/10 border border-emerald-200/90 rounded-2xl flex items-center gap-2.5 text-left">
                           <div className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
                             <Gift size={15} className="animate-bounce" />
@@ -2043,7 +2331,9 @@ const App: React.FC = () => {
                           <div className="text-[10px] leading-tight">
                             <p className="font-black text-emerald-900 uppercase tracking-wide text-[10px]">Promo Rilegatura Gratuita</p>
                             <p className="text-emerald-700 font-medium text-[10px] mt-0.5 leading-snug">
-                              1 rilegatura in omaggio ogni € 15 di stampe per tutti i tipi di rilegatura!
+                              {isOxford
+                                ? 'Rilegatura gratis per ordini oltre € 60 già scontati!'
+                                : `Rilegatura in omaggio da € ${b.promoThreshold} di stampa per singola copia!`}
                             </p>
                           </div>
                         </div>
@@ -2119,20 +2409,10 @@ const App: React.FC = () => {
                   </div>
                 ) : (
                   <div className="text-[11px] text-amber-900 font-medium">
-                    Totale già scontato: <strong>{fmt(calculated.grossTotal * 0.8)}</strong>. 
+                    Totale già scontato: <strong>{fmt(round5(calculated.grossTotal * 0.8))}</strong>. 
                     Mancano solo <strong className="text-emerald-700">{fmt(calculated.missingForOver60)}</strong> per azzerare Rilegatura e Spedizione SDA!
                   </div>
                 )}
-              </div>
-            )}
-
-            {/* Avviso promozionale colore per grandi quantità */}
-            {calculated.isColorBulk && (
-              <div className="bg-blue-50 border border-blue-200 rounded-2xl p-3 flex items-center gap-2 text-blue-900 text-xs">
-                <span className="text-base">🎉</span>
-                <span className="font-bold">
-                  Sconto quantità Colori attivo! Tariffa € 0,25 per aver superato 50 pagine a colori.
-                </span>
               </div>
             )}
 
@@ -2141,6 +2421,9 @@ const App: React.FC = () => {
                 {jobs.map((j, idx) => {
                   const currentBinding = BINDING_TYPES.find(b => b.id === j.bindingId) || BINDING_TYPES[0];
                   const detail = calculated.jobDetails.find(d => d.job.id === j.id);
+                  const bwRateHint = detail?.isCartoncino
+                    ? (detail.isA3 ? '€ 1,00 / facciata (A3 Cartoncino)' : '€ 0,50 / facciata (Cartoncino)')
+                    : (detail?.isA3 ? '€ 0,25 / facciata (A3)' : '€ 0,10 (1-14 pag) • € 0,07 (da 15ª)');
 
                   return (
                     <div key={j.id} className="bg-white rounded-4xl p-5 sm:p-6 card-shadow space-y-5 border border-gray-100 relative">
@@ -2148,7 +2431,7 @@ const App: React.FC = () => {
                       <div className="flex justify-between items-start border-b border-gray-100 pb-3 gap-2">
                         <div className="flex items-center gap-3">
                           <div className="w-12 h-12 rounded-xl overflow-hidden border border-gray-200 shrink-0 bg-slate-900">
-                            <img src={currentBinding.imageUrl} className="w-full h-full object-cover" alt="" />
+                            <img src={currentBinding.imageUrl} referrerPolicy="no-referrer" className="w-full h-full object-cover" alt="" />
                           </div>
                           <div>
                             <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest block">
@@ -2167,7 +2450,7 @@ const App: React.FC = () => {
                               <span className="text-[10px] font-bold text-gray-500">Rilegatura:</span>
                               <select 
                                 value={j.bindingId}
-                                onChange={e => setJobs(prev => prev.map(x => x.id === j.id ? { ...x, bindingId: e.target.value } : x))}
+                                onChange={e => updateJobOptions(j.id, { bindingId: e.target.value })}
                                 className="text-[10px] font-black uppercase text-gray-800 bg-gray-50 border border-gray-200 rounded-lg px-2 py-0.5 focus:outline-none"
                               >
                                 {BINDING_TYPES.map(bt => (
@@ -2230,17 +2513,164 @@ const App: React.FC = () => {
                         )}
                       </div>
 
+                      {/* Opzioni Stampa Listino 2027 (Formato, Supporto, Qualità, 2 su 1, Tutto B&N) */}
+                      {detail && (
+                        <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl p-3.5 space-y-3">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-slate-600">
+                              Opzioni di Stampa (Listino 2027)
+                            </span>
+                            {detail.a3BindMultiplier === 2 && (
+                              <span className="text-[9px] font-black uppercase bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-md">
+                                Rilegatura A3 ×2
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Formato A4 / A3 */}
+                          <div className="space-y-1">
+                            <span className="text-[10px] font-bold uppercase text-slate-500 block">Formato</span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {(['A4', 'A3'] as PrintFormat[]).map(f => (
+                                <button
+                                  key={f}
+                                  type="button"
+                                  onClick={() => updateJobOptions(j.id, { format: f })}
+                                  className={`py-2 px-3 rounded-xl text-xs font-black uppercase transition-all cursor-pointer ${
+                                    detail.formatLabel === f
+                                      ? 'bg-slate-900 text-white shadow-xs'
+                                      : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  Formato {f}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Supporto Carta / Cartoncino */}
+                          <div className="space-y-1">
+                            <span className="text-[10px] font-bold uppercase text-slate-500 block">Supporto</span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => updateJobOptions(j.id, { paperType: 'carta' })}
+                                className={`py-2 px-2.5 rounded-xl text-[11px] font-black uppercase transition-all cursor-pointer ${
+                                  !detail.isCartoncino
+                                    ? 'bg-slate-900 text-white shadow-xs'
+                                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                {detail.isHighDef && !detail.isCartoncino ? 'Carta 100gr' : 'Carta 80gr'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateJobOptions(j.id, { paperType: 'cartoncino' })}
+                                className={`py-2 px-2.5 rounded-xl text-[11px] font-black uppercase transition-all cursor-pointer ${
+                                  detail.isCartoncino
+                                    ? 'bg-slate-900 text-white shadow-xs'
+                                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                Cartoncino 200/300g
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Qualità Stampa: Standard 600 dpi / Alta Definizione 1200 dpi */}
+                          <div className="space-y-1">
+                            <span className="text-[10px] font-bold uppercase text-slate-500 block">Qualità Stampa</span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                disabled={detail.forcedHdForCartoncino}
+                                onClick={() => updateJobOptions(j.id, { quality: '600' })}
+                                className={`py-2 px-2.5 rounded-xl text-[11px] font-black uppercase transition-all ${
+                                  !detail.isHighDef
+                                    ? 'bg-slate-900 text-white shadow-xs cursor-pointer'
+                                    : detail.forcedHdForCartoncino
+                                      ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
+                                      : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100 cursor-pointer'
+                                }`}
+                                title={detail.forcedHdForCartoncino ? 'Su cartoncino le stampe a colori sono disponibili solo in Alta Definizione 1200 dpi' : 'Standard 600 dpi'}
+                              >
+                                Standard 600 dpi
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateJobOptions(j.id, { quality: '1200' })}
+                                className={`py-2 px-2.5 rounded-xl text-[11px] font-black uppercase transition-all cursor-pointer ${
+                                  detail.isHighDef
+                                    ? 'bg-amber-600 text-white shadow-xs'
+                                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                Alta Def. 1200 dpi
+                              </button>
+                            </div>
+                            {detail.forcedHdForCartoncino && (
+                              <p className="text-[10px] text-amber-800 font-bold bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                                Su Cartoncino 200g/300g le pagine a colori vengono stampate in Alta Definizione 1200 dpi.
+                              </p>
+                            )}
+                          </div>
+
+                          {/* Toggle Tutto B&N e 2 Pagine su 1 */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                            <div className="flex items-center justify-between bg-white border border-slate-200 rounded-xl px-3 py-2">
+                              <div>
+                                <span className="text-[10px] font-black uppercase text-slate-800 block">Tutto B&N</span>
+                                <span className="text-[9px] text-slate-400 font-medium">Forza 600 dpi B/N</span>
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={detail.isJobBw}
+                                onClick={() => updateJobOptions(j.id, { isBwOnly: !detail.isJobBw })}
+                                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${detail.isJobBw ? 'bg-slate-900' : 'bg-slate-300'}`}
+                                title="Stampa tutte le pagine in bianco e nero"
+                              >
+                                <span
+                                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${detail.isJobBw ? 'translate-x-5' : 'translate-x-0'}`}
+                                />
+                              </button>
+                            </div>
+
+                            <div className="flex items-center justify-between bg-white border border-slate-200 rounded-xl px-3 py-2">
+                              <div>
+                                <span className="text-[10px] font-black uppercase text-slate-800 block">2 Pagine su 1</span>
+                                <span className="text-[9px] text-slate-400 font-medium">
+                                  {detail.twoUp ? `Facciate: ${detail.b} B&N + ${detail.c} Col.` : 'Dimezza facciate'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={detail.twoUp}
+                                onClick={() => updateJobOptions(j.id, { twoUp: !detail.twoUp })}
+                                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${detail.twoUp ? 'bg-emerald-600' : 'bg-slate-300'}`}
+                                title="Stampa 2 pagine su 1 facciata"
+                              >
+                                <span
+                                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${detail.twoUp ? 'translate-x-5' : 'translate-x-0'}`}
+                                />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       {/* Inputs Pagine e Copie */}
-                      <div className="space-y-3 pt-2">
+                      <div className="space-y-3 pt-1">
                         <div className="flex items-center justify-between gap-4 bg-gray-50/70 p-3 rounded-2xl border border-gray-100 hover:bg-gray-50">
                           <div className="flex flex-col">
                             <span className="text-xs font-black text-gray-800 uppercase tracking-tight">Pagine B&N</span>
-                            <span className="text-[10px] text-gray-400 font-bold leading-tight">€ {PRICING_CONFIG.printBwStandard.toFixed(2)} cad.</span>
+                            <span className="text-[10px] text-gray-400 font-bold leading-tight">{bwRateHint}</span>
                           </div>
                           <div className="w-32 shrink-0">
                             <NumIn 
                               v={j.bwPages} 
-                              onChange={v => setJobs(prev => prev.map(x => x.id === j.id ? { ...x, bwPages: v as number } : x))} 
+                              onChange={v => updateJobOptions(j.id, { bwPages: v as number })} 
                             />
                           </div>
                         </div>
@@ -2248,12 +2678,16 @@ const App: React.FC = () => {
                         <div className="flex items-center justify-between gap-4 bg-gray-50/70 p-3 rounded-2xl border border-gray-100 hover:bg-gray-50">
                           <div className="flex flex-col">
                             <span className="text-xs font-black text-gray-800 uppercase tracking-tight">Pagine a Colori</span>
-                            <span className="text-[10px] text-gray-400 font-bold leading-tight">€ {calculated.colorRateA4.toFixed(2)} cad.</span>
+                            <span className="text-[10px] text-gray-400 font-bold leading-tight">
+                              {detail?.isJobBw
+                                ? 'Conteggiate in B&N (Tutto B&N attivo)'
+                                : `${fmt(detail?.colUnit ?? PRICING_CONFIG.std600.carta.a4ColorRate)} / facciata • ${detail?.qualityLabel || 'Standard 600 dpi'}`}
+                            </span>
                           </div>
                           <div className="w-32 shrink-0">
                             <NumIn 
                               v={j.colorPages} 
-                              onChange={v => setJobs(prev => prev.map(x => x.id === j.id ? { ...x, colorPages: v as number } : x))} 
+                              onChange={v => updateJobOptions(j.id, { colorPages: v as number })} 
                             />
                           </div>
                         </div>
@@ -2273,37 +2707,55 @@ const App: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Box promozionale OMAGGIO per fascicolo */}
+                      {/* Box promozionale OMAGGIO e Subtotale per fascicolo */}
                       {detail && (
                         <div className="space-y-2 pt-1">
                           {detail.isOmaggio && (
                             <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 flex items-center justify-between text-emerald-800 text-xs font-black uppercase">
                               <span className="flex items-center gap-1.5">
                                 <Gift size={16} className="text-emerald-600" />
-                                {detail.allOmaggio 
-                                  ? 'Rilegatura in Omaggio (Promo 15€)!' 
-                                  : `${detail.freeBindingsCount} Rilegatur${detail.freeBindingsCount > 1 ? 'e' : 'a'} in Omaggio!`}
+                                {isOxford
+                                  ? 'Rilegatura in Omaggio (Oxford > 60€)!'
+                                  : `Rilegatura in Omaggio (Promo € ${detail.binding.promoThreshold}/copia)!`}
                               </span>
                               <span className="text-emerald-700 font-black">-{fmt(detail.discount)}</span>
                             </div>
                           )}
 
                           {!detail.isOmaggio && detail.missingForPromo > 0 && !isOxford && (
-                            <div className="bg-emerald-50/50 border border-emerald-200/60 rounded-2xl p-2.5 flex items-center justify-between text-emerald-800 text-[11px] font-medium">
-                              <span className="flex items-center gap-1.5">
+                            <div className="bg-emerald-50/50 border border-emerald-200/60 rounded-2xl p-2.5 flex items-center justify-between gap-2 text-emerald-800 text-[11px] font-medium">
+                              <span className="flex items-center gap-1.5 shrink-0">
                                 <Gift size={14} className="text-emerald-600 shrink-0" />
                                 <span>Promo Rilegatura:</span>
                               </span>
-                              <span>Aggiungi <strong>{fmt(detail.missingForPromo)}</strong> di stampe per 1 rilegatura GRATIS!</span>
+                              <span className="text-right">
+                                Aggiungi <strong>{fmt(detail.missingForPromo)}</strong> di stampa per copia per rilegatura GRATIS (soglia € {detail.binding.promoThreshold})!
+                              </span>
                             </div>
                           )}
 
-                          {/* Subtotale Fascicolo */}
-                          <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-150 flex justify-between items-center text-xs">
-                            <span className="font-bold text-slate-500 uppercase text-[10px]">
-                              Subtotale {isOxford ? 'Fascicolo (scontato 20%)' : 'Fascicolo'}
-                            </span>
-                            <span className="text-brandBlue font-black text-base">{fmt(detail.jobFinalCost)}</span>
+                          {/* Subtotale Fascicolo con dettaglio Servizio File (€ 0,30) */}
+                          <div className="p-3.5 bg-yellow-50/90 rounded-2xl border border-yellow-200 space-y-1.5 text-xs">
+                            <div className="flex justify-between items-center text-[11px] text-slate-600">
+                              <span>Stampe ({detail.formatLabel} • {detail.paperLabel}):</span>
+                              <span className="font-bold text-slate-800">{fmt(detail.jobPrintCost)}</span>
+                            </div>
+                            <div className="flex justify-between items-center text-[11px] text-slate-600">
+                              <span>Rilegatura ({detail.binding.title}{detail.a3BindMultiplier === 2 ? ' A3 ×2' : ''}):</span>
+                              <span className="font-bold text-slate-800">
+                                {detail.isOmaggio ? 'OMAGGIO (€ 0,00)' : fmt(detail.totalBindCost)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between items-center text-[11px] text-slate-600">
+                              <span>Servizio gestione file:</span>
+                              <span className="font-bold text-slate-800">+{fmt(detail.fileServiceFee)}</span>
+                            </div>
+                            <div className="pt-1.5 border-t border-yellow-200 flex justify-between items-center">
+                              <span className="font-bold text-slate-700 uppercase text-[10px]">
+                                Subtotale {isOxford ? 'Fascicolo (scontato 20%)' : 'Fascicolo'}
+                              </span>
+                              <span className="text-brandBlue font-black text-base">{fmt(detail.jobFinalCost)}</span>
+                            </div>
                           </div>
                         </div>
                       )}
@@ -2314,14 +2766,11 @@ const App: React.FC = () => {
                 {/* Pulsante aggiungi altro documento */}
                 <button 
                   onClick={() => {
-                    const newJob: PrintJob = {
+                    const newJob = createDefaultJob({
                       id: Date.now().toString(),
                       name: `Fascicolo #${jobs.length + 1}`,
-                      bwPages: 0,
-                      colorPages: 0,
-                      cps: 1,
                       bindingId: 'plastic'
-                    };
+                    });
                     setJobs([...jobs, newJob]);
                   }}
                   className="w-full py-4 border-2 border-dashed border-gray-200 hover:border-gray-300 text-gray-600 hover:text-gray-800 rounded-3xl font-black text-xs uppercase flex items-center justify-center gap-2 transition-all cursor-pointer bg-gray-50 active:scale-[0.98]"
@@ -2330,9 +2779,9 @@ const App: React.FC = () => {
                 </button>
 
                 {/* Banner Totale Provvisorio */}
-                <div className="bg-emerald-50 rounded-3xl p-5 border border-emerald-100 flex justify-between items-center mt-6">
+                <div className="bg-yellow-50/90 rounded-3xl p-5 border border-yellow-200 flex justify-between items-center mt-6">
                   <div className="flex flex-col">
-                    <span className="text-[10px] font-black uppercase text-emerald-800/60 tracking-wider">Totale Preventivo</span>
+                    <span className="text-[10px] font-black uppercase text-amber-900/70 tracking-wider">Totale Preventivo</span>
                     {isOxford ? (
                       <span className="text-[11px] text-emerald-700 font-black">
                         Convenzione Oxford (-20% applicato)
